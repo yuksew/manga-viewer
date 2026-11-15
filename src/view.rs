@@ -102,12 +102,39 @@ pub fn step(cur: usize, delta: isize, count: usize) -> usize {
 pub const SLIDER_ZONE: f32 = 72.0;
 /// 窓の上端からこの距離（点）以内にカーソルがあると頁番号・モードの表示を出す（#15）。
 pub const TOP_ZONE: f32 = 48.0;
+/// 上部の帯の右端に出すごみ箱ボタンの幅。
+const TRASH_BUTTON_WIDTH: f32 = 44.0;
+
+/// ごみ箱の絵を `center` に高さ `size` で描く（フォントに頼らず線で描く）。
+fn paint_trash(painter: &egui::Painter, center: egui::Pos2, size: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let at = |x: f32, y: f32| center + egui::vec2(x, y) * size;
+    let lines = [
+        // ふた・取っ手
+        [at(-0.40, -0.30), at(0.40, -0.30)],
+        [at(-0.14, -0.30), at(-0.14, -0.46)],
+        [at(-0.14, -0.46), at(0.14, -0.46)],
+        [at(0.14, -0.46), at(0.14, -0.30)],
+        // 胴
+        [at(-0.31, -0.30), at(-0.25, 0.46)],
+        [at(-0.25, 0.46), at(0.25, 0.46)],
+        [at(0.25, 0.46), at(0.31, -0.30)],
+        // 胴の筋
+        [at(-0.10, -0.12), at(-0.09, 0.28)],
+        [at(0.10, -0.12), at(0.09, 0.28)],
+    ];
+    for line in lines {
+        painter.line_segment(line, stroke);
+    }
+}
 /// スライダーをつまんでいる間に出す行き先の縮小画像の高さ（点、#17）。
 const PREVIEW_HEIGHT: f32 = 180.0;
 /// 縮小画像を持っておく最大数（超えたら捨てて作り直す）。
 const PREVIEW_KEEP: usize = 64;
 /// 頁スライダーの帯の高さ（点）。
 const SLIDER_HEIGHT: f32 = 48.0;
+/// 冊をごみ箱へ送る前に、裏の復号が冊（開いたままの zip）を手放すのを待つ上限。
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// 見開きにする最小の窓幅（これより狭いと自動で単頁）。
 pub const SPREAD_MIN_WIDTH: f32 = 700.0;
@@ -476,6 +503,8 @@ pub struct ViewApp {
     persist: bool,
     /// このフレームに頁スライダーを出した範囲（その上のダブルクリックは全画面にしない）
     slider_rect: Option<egui::Rect>,
+    /// 上部の帯に出しているごみ箱ボタンの範囲（出していなければ None）。
+    trash_rect: Option<egui::Rect>,
     /// 上部に出す表示の文字列（[`ViewApp::status`]）
     status: String,
     /// 今の冊の見開きの組をずらしているか（#16）
@@ -494,6 +523,10 @@ pub struct ViewApp {
     dims_started: bool,
     dims_tx: Sender<(u64, Vec<bool>)>,
     dims_rx: Receiver<(u64, Vec<bool>)>,
+    /// 開いている冊をごみ箱へ送るか確認中。出ている間は他の入力を無視する
+    confirm_delete: bool,
+    /// ごみ箱へ送る処理（試験では差し替える）
+    trash: fn(&Path) -> Result<(), String>,
 }
 
 impl ViewApp {
@@ -613,6 +646,7 @@ impl ViewApp {
             slider_drag: None,
             persist: false,
             slider_rect: None,
+            trash_rect: None,
             status: String::new(),
             shifted: false,
             shifted_books: HashSet::new(),
@@ -624,6 +658,96 @@ impl ViewApp {
             dims_started: false,
             dims_tx,
             dims_rx,
+            confirm_delete: false,
+            trash: crate::fileops::trash,
+        }
+    }
+
+    /// ごみ箱へ送る処理を差し替える（試験で実際のごみ箱を使わないため）。
+    pub fn set_trash(&mut self, trash: fn(&Path) -> Result<(), String>) {
+        self.trash = trash;
+    }
+
+    /// 開いている冊をごみ箱へ送るか確認中か。
+    #[must_use]
+    pub fn confirming_delete(&self) -> bool {
+        self.confirm_delete
+    }
+
+    /// 開いている冊をごみ箱へ送り、索引からも消す。その後は次のファイル（無ければ前のファイル）を
+    /// 開き、どちらも無ければ一覧（無ければ空の窓）へ戻る。送れなければ同じ冊を開き直して理由を出す。
+    fn delete_current(&mut self) {
+        let Some(book) = self.book.take() else {
+            return;
+        };
+        let path = book.path().to_path_buf();
+        let page = self.page;
+        // 消す前に行き先を決める（消した後は索引の順で隣を探せない）
+        let rows = self
+            .index
+            .as_ref()
+            .and_then(|(db, root)| load_rows(db, root.as_deref()));
+        let next = [NavDir::Next, NavDir::Prev]
+            .into_iter()
+            .find_map(|dir| resolve_neighbor(&path, dir, rows.as_deref()));
+
+        // 開いたままの zip は消せないことがあるので、裏の復号が手放すのを待ってから閉じる
+        self.cache.clear();
+        self.inflight.clear();
+        self.visible.clear();
+        self.previews.clear();
+        self.placeholder = None;
+        self.generation += 1;
+        self.opens += 1;
+        let mut book = book;
+        let until = Instant::now() + CLOSE_WAIT;
+        loop {
+            match Arc::try_unwrap(book) {
+                Ok(only) => break drop(only),
+                Err(shared) if Instant::now() >= until => break drop(shared),
+                Err(shared) => book = shared,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let trash = self.library.as_ref().map_or(self.trash, Library::trash_fn);
+        if let Err(err) = trash(&path) {
+            self.open_dropped(&path);
+            self.page = page;
+            self.open_error = Some(format!("ごみ箱へ送れませんでした: {err}"));
+            return;
+        }
+        self.shifted_books.remove(&path);
+        if let Some(lib) = self.library.as_mut() {
+            lib.forget_deleted(&path);
+        } else {
+            if let Some((db, root)) = &self.index {
+                if let Ok(index) = Index::open(db) {
+                    let _ = index.remove_book_at(&path);
+                }
+                // 空になったフォルダは root の手前まで消す
+                if let (Some(dir), Some(root)) = (path.parent(), root) {
+                    let root = std::path::absolute(root).unwrap_or_else(|_| root.clone());
+                    crate::fileops::prune_empty_dirs(dir, &root);
+                }
+            } else if let Some((dir, above)) = path.parent().and_then(|d| Some((d, d.parent()?))) {
+                // 索引なしで開いた冊は、置いてあったフォルダが空になったときだけそれを消す
+                crate::fileops::prune_empty_dirs(dir, above);
+            }
+        }
+        match next {
+            Some(next) => {
+                self.open_dropped(&next);
+                if self.open_error.is_none() {
+                    self.notice = Some("ごみ箱へ送りました。隣のファイルを開いています");
+                    return;
+                }
+                if self.library.is_some() {
+                    self.back_to_library();
+                }
+            }
+            None if self.library.is_some() => self.back_to_library(),
+            None => self.title.clear(),
         }
     }
 
@@ -653,6 +777,7 @@ impl ViewApp {
         let path = self.book.take().map(|b| b.path().to_path_buf());
         self.placeholder = None;
         self.prompt = None;
+        self.confirm_delete = false;
         self.notice = None;
         self.open_error = None;
         self.cache.clear();
@@ -692,6 +817,7 @@ impl ViewApp {
         self.shifted = self.book_is_shifted();
         self.page = 0;
         self.prompt = None;
+        self.confirm_delete = false;
         self.notice = None;
         self.open_error = None;
         self.previews.clear();
@@ -920,6 +1046,7 @@ impl ViewApp {
         self.handle_fullscreen(ctx);
         self.update_window_drag(ctx);
         self.slider_rect = None;
+        self.trash_rect = None;
         if let Some(err) = &self.open_error {
             ui.colored_label(egui::Color32::LIGHT_RED, err);
         }
@@ -952,8 +1079,22 @@ impl ViewApp {
 
         // 確認中は他の送り入力（キー/ホイール）を見ない。出した同じフレームの Enter/Esc/ホイールも見ない
         let was_prompting = self.prompt.is_some();
-        if !was_prompting {
+        let was_confirming = self.confirm_delete;
+        if !was_prompting && !was_confirming {
             self.handle_input(ctx);
+        }
+        if self.confirm_delete {
+            let title = self.title.clone();
+            if let Some(send) = crate::library::confirm_trash(ui, &[&title], was_confirming) {
+                self.confirm_delete = false;
+                if send {
+                    self.delete_current();
+                    // 一覧へ戻った・空の窓になったフレームは、頁を描かずに終える
+                    if self.book.is_none() {
+                        return;
+                    }
+                }
+            }
         }
         if let Some(dir) = self.prompt {
             self.show_prompt(ui, dir, was_prompting);
@@ -1005,15 +1146,19 @@ impl ViewApp {
             };
             draw_slot(ui, rect, slot, align);
         }
-        self.show_top_bar(ctx);
-        if self.prompt.is_none() {
+        self.show_top_bar(ui);
+        if self.prompt.is_none() && !self.confirm_delete {
             self.show_page_slider(ctx, count);
         }
     }
 
     /// 上端にカーソルがある間だけ、頁番号・モード（全画面では冊名も）を頁の上に重ねて出す（#15）。
     /// 候補が無かったなどの通知はカーソルに関係なく出す（隠さない）。
-    fn show_top_bar(&self, ctx: &egui::Context) {
+    ///
+    /// 帯を出している間は右端にごみ箱のボタンも出す。押すと Delete と同じ確認が出る。
+    fn show_top_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         let screen = ctx.content_rect();
         let near_top = ctx
             .input(|i| i.pointer.hover_pos())
@@ -1043,12 +1188,39 @@ impl ViewApp {
         let height = galleys.iter().map(|g| g.size().y).sum::<f32>() + margin.y * 2.0;
         let bar = egui::Rect::from_min_size(screen.left_top(), egui::vec2(screen.width(), height));
         painter.rect_filled(bar, 0.0, egui::Color32::from_black_alpha(190));
+        let row = galleys.first().map_or(0.0, |g| g.size().y) + margin.y * 2.0;
         let mut pos = bar.min + margin;
         for galley in galleys {
             let h = galley.size().y;
             painter.galley(pos, galley, egui::Color32::WHITE);
             pos.y += h;
         }
+        if !near_top || self.prompt.is_some() || self.confirm_delete {
+            return;
+        }
+        // 当たり判定は頁と同じ層に置き、絵は帯の上へ描く（帯の層は入力を受けない）
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(screen.right() - TRASH_BUTTON_WIDTH, screen.top()),
+            egui::vec2(TRASH_BUTTON_WIDTH, row),
+        );
+        self.trash_rect = Some(rect);
+        let resp = ui
+            .interact(rect, egui::Id::unique("trash-button"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("ごみ箱へ送る（Delete）");
+        if resp.hovered() {
+            painter.rect_filled(rect, 0.0, egui::Color32::from_white_alpha(40));
+        }
+        paint_trash(&painter, rect.center(), row * 0.56, egui::Color32::WHITE);
+        if resp.clicked() {
+            self.confirm_delete = true;
+        }
+    }
+
+    /// 上部の帯のごみ箱ボタンの範囲。帯を出していないとき・確認中は None。
+    #[must_use]
+    pub fn trash_button(&self) -> Option<egui::Rect> {
+        self.trash_rect
     }
 
     /// 上部に出す表示（頁番号・モード、全画面では冊名も）。上端にカーソルがあるときだけ見える。
@@ -1207,8 +1379,8 @@ impl ViewApp {
             return;
         }
         // 閲覧中は押した位置が確認のボタンなどのウィジェットなら動かさない。冊を開いていない
-        // とき（一覧・空の窓）は、表紙のマスのようにクリックだけを受けるものの上からでも動かし、
-        // ドラッグを掴んだウィジェット（スクロールバー）があるときだけ動かさない
+        // とき（一覧・空の窓）は、見出しのようにクリックだけを受けるものの上からでも動かし、
+        // ドラッグを掴んだウィジェット（スクロールバー・冊の移動に使う表紙のマス）があるときだけ動かさない
         let on_widget = if self.book.is_some() {
             ctx.egui_wants_pointer_input()
         } else {
@@ -1234,14 +1406,16 @@ impl ViewApp {
         let esc =
             full && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let slider = self.slider_rect;
+        let trash = self.trash_rect;
         let double = self.book.is_some()
             && self.prompt.is_none()
+            && !self.confirm_delete
             && ctx.input(|i| {
                 i.pointer
                     .button_double_clicked(egui::PointerButton::Primary)
                     && i.pointer
                         .interact_pos()
-                        .is_some_and(|p| !slider.is_some_and(|r| r.contains(p)))
+                        .is_some_and(|p| ![slider, trash].iter().flatten().any(|r| r.contains(p)))
             });
         if f11 || double {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
@@ -1258,6 +1432,11 @@ impl ViewApp {
                 return;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Delete = 開いている冊をごみ箱へ送る（確認を出す）
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+            self.confirm_delete = true;
+            return;
         }
         if ctx.input(spread_toggle_pressed) {
             self.spread = !self.spread;

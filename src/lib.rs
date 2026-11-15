@@ -4,6 +4,7 @@ pub mod cli;
 pub mod cover;
 pub mod decode;
 pub mod drag;
+pub mod fileops;
 pub mod imgcheck;
 pub mod index;
 pub mod library;

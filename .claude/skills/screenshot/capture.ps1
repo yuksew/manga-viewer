@@ -10,7 +10,7 @@ param(
     # 開く冊（zip かフォルダ）。省略すると 5 頁のサンプル冊を作って使う
     [string]$Book,
     # SendKeys の文字列を順に送る。`shot` は撮影（F12）、`mouse:<x>,<y>` は窓の中身の割合位置（0〜1）へカーソルを動かす、
-    # `dblclick:<x>,<y>` はその位置でダブルクリックする、`down:<x>,<y>` / `up:<x>,<y>` はその位置で左ボタンを押す / 離す
+    # `click:<x>,<y>` はその位置でクリックする、`dblclick:<x>,<y>` はその位置でダブルクリックする、`down:<x>,<y>` / `up:<x>,<y>` はその位置で左ボタンを押す / 離す
     [string[]]$Keys = @('shot'),
     # target/screenshots/<Name>.png に保存する
     [string]$Name = 'capture',
@@ -19,7 +19,11 @@ param(
     # キーとキーの間の待ち（ms）
     [int]$StepMs = 800,
     # Orca で開かない
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    # 冊ではなく一覧画面を撮る。-Root（冊を置いたフォルダ）を省くと、長い題名・フォルダ分けを含む合成の棚を作る。
+    # 索引は一時 DB に作る（既定の DB には触らない）
+    [switch]$Library,
+    [string]$Root
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot\..\..\..").Path
@@ -44,11 +48,9 @@ public class MvCapWin3 {
 }
 '@
 
-if (-not $Book) {
-    # 表紙 + 色違いの 4 頁（頁番号入り）
-    $Book = Join-Path $work 'sample'
+# 表紙 + 色違いの頁（頁番号入り）のフォルダ冊を作る
+function New-SampleBook([string]$Book, [string[]]$colors = @('#3c3c3c', '#dc5050', '#508cdc', '#5abe78', '#c8a03c')) {
     New-Item -ItemType Directory -Force $Book | Out-Null
-    $colors = @('#3c3c3c', '#dc5050', '#508cdc', '#5abe78', '#c8a03c')
     $font = New-Object System.Drawing.Font('Arial', 120)
     $fmt = New-Object System.Drawing.StringFormat
     $fmt.Alignment = 'Center'; $fmt.LineAlignment = 'Center'
@@ -63,6 +65,20 @@ if (-not $Book) {
         $g.Dispose(); $bmp.Dispose()
     }
 }
+if ($Library) {
+    if (-not $Root) {
+        $Root = Join-Path $work 'shelf'
+        $long = 'とても長い題名のファイルで三行以上に折り返すはずのもの 第01巻 [完全版] (2026-11-15) extra-long-suffix'
+        $names = @('直下の本', "直下 $long", 'シリーズA\第1巻', "シリーズA\$long", 'シリーズA\第3巻', 'シリーズA\第4巻', 'シリーズA\第5巻',
+            'シリーズB\上', 'シリーズB\下', '単発X\単発X', '単発Y\単発Y')
+        $palette = @('#dc5050', '#508cdc', '#5abe78', '#c8a03c', '#8c50dc', '#3c9c9c')
+        $n = 0
+        foreach ($rel in $names) { New-SampleBook (Join-Path $Root $rel) @($palette[$n++ % $palette.Count], '#3c3c3c') }
+    }
+} elseif (-not $Book) {
+    $Book = Join-Path $work 'sample'
+    New-SampleBook $Book
+}
 
 Push-Location $repo
 try { cargo build -q } finally { Pop-Location }
@@ -73,7 +89,14 @@ $env:MV_SCREENSHOT = $shots
 $env:MV_PERSIST = '0'
 $exe = Join-Path $repo 'target\debug\manga-viewer.exe'
 $err = Join-Path $work 'stderr.txt'
-$p = Start-Process -FilePath $exe -ArgumentList @('view', '--path', "`"$Book`"") -PassThru -RedirectStandardError $err
+$launch = @('view', '--path', "`"$Book`"")
+if ($Library) {
+    $db = Join-Path $work 'index.db'
+    & $exe index "$Root" --db "$db" --thumbs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '索引に失敗' }
+    $launch = @('--db', "`"$db`"", '--root', "`"$Root`"")
+}
+$p = Start-Process -FilePath $exe -ArgumentList $launch -PassThru -RedirectStandardError $err
 try {
     Start-Sleep -Milliseconds $WaitMs
     $p.Refresh()
@@ -96,7 +119,7 @@ try {
     [MvCapWin3]::SetProcessDPIAware() | Out-Null
     foreach ($k in $Keys) {
         Ensure-Foreground
-        if ($k -match '^(mouse|dblclick|down|up):([\d.]+),([\d.]+)$') {
+        if ($k -match '^(mouse|click|dblclick|down|up):([\d.]+),([\d.]+)$') {
             $r = New-Object MvCapWin3+RECT
             [MvCapWin3]::GetClientRect($hwnd, [ref]$r) | Out-Null
             $pt = New-Object MvCapWin3+POINT
@@ -108,6 +131,13 @@ try {
             [MvCapWin3]::SetCursorPos($pt.X, $pt.Y) | Out-Null
             if ($Matches[1] -eq 'down') { [MvCapWin3]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero) }
             if ($Matches[1] -eq 'up') { [MvCapWin3]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero) }
+            if ($Matches[1] -eq 'click') {
+                # egui は押してから 0.8 秒以内に離さないとクリックにしないので、down/up を分けずにここで続けて送る
+                Start-Sleep -Milliseconds 100
+                [MvCapWin3]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+                Start-Sleep -Milliseconds 60
+                [MvCapWin3]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+            }
             if ($Matches[1] -eq 'dblclick') {
                 Start-Sleep -Milliseconds 100
                 foreach ($n in 1..2) {

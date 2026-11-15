@@ -581,6 +581,48 @@ impl Index {
         })
     }
 
+    /// 冊を索引から消す（表紙も消える）。ディスクのファイルには触らない。
+    pub fn remove_book(&self, id: i64) -> Result<(), IndexError> {
+        sql(
+            "delete",
+            self.conn.execute(DELETE_BOOK, rusqlite::params![id]),
+        )?;
+        Ok(())
+    }
+
+    /// `path` に置いてあった冊を索引から消す（閲覧中に消した冊。一覧を持たない窓が使う）。
+    pub fn remove_book_at(&self, path: &Path) -> Result<(), IndexError> {
+        sql(
+            "delete",
+            self.conn.execute(
+                "DELETE FROM books WHERE key = ?1",
+                rusqlite::params![path_key(path)],
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// 冊の置き場所を `new_path` に書き換える（ディスクで移した後に呼ぶ。id と表紙はそのまま）。
+    /// 移動先の path に古い行が残っていれば先に消す。
+    pub fn move_book(&self, id: i64, new_path: &Path) -> Result<(), IndexError> {
+        let key = path_key(new_path);
+        sql(
+            "move",
+            self.conn.execute(
+                "DELETE FROM books WHERE key = ?1 AND id <> ?2",
+                rusqlite::params![key, id],
+            ),
+        )?;
+        sql(
+            "move",
+            self.conn.execute(
+                "UPDATE books SET key = ?1, path = ?2 WHERE id = ?3",
+                rusqlite::params![key, new_path.to_string_lossy(), id],
+            ),
+        )?;
+        Ok(())
+    }
+
     /// 既に入っている冊を `path` の鍵で引けるようにして返す。
     fn existing_rows(&self) -> Result<HashMap<String, BookRow>, IndexError> {
         let books = self.books()?;

@@ -114,18 +114,14 @@ fn library(t: &TmpDir) -> ViewApp {
 }
 
 #[test]
-fn library_drags_from_covers_and_header_and_still_selects_by_click() {
+fn library_drags_from_header_and_margin_but_covers_carry_the_file() {
     let t = TmpDir::new("drag-library");
     let mut h = Harness::new(library(&t));
     h.frame(vec![]);
-    // 2 つ目の表紙のマス（1 マス 200×300、見出しの下）の上から
+    // 2 つ目の表紙のマス（見出しの下）の上からは窓を動かさない（冊をつかんで運ぶ操作になる）
     let second = egui::pos2(300.0, 150.0);
-    assert!(h.drag_from(second), "表紙の上から窓を動かせない");
-    assert_eq!(
-        h.app.library().unwrap().selected(),
-        0,
-        "ドラッグでは選ばない"
-    );
+    assert!(!h.drag_from(second), "表紙のドラッグで窓が動いた");
+    assert_eq!(h.app.library().unwrap().selected(), 1, "つかんだ冊を選ぶ");
     // 見出し（ルートと冊数）の上からも
     assert!(
         h.drag_from(egui::pos2(30.0, 8.0)),
@@ -137,8 +133,9 @@ fn library_drags_from_covers_and_header_and_still_selects_by_click() {
         "余白から窓を動かせない"
     );
     // 動かさずに押して離せば、従来どおりその冊を選ぶ
-    h.click(second);
-    assert_eq!(h.app.library().unwrap().selected(), 1);
+    let third = egui::pos2(500.0, 150.0);
+    h.click(third);
+    assert_eq!(h.app.library().unwrap().selected(), 2);
     assert!(h.app.in_library());
 }
 

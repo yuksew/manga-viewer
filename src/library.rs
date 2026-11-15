@@ -1,14 +1,21 @@
 //! 冊の一覧画面（設計 p0-3a・§3 の 1、#1）。
 //!
-//! 索引 DB の冊を表紙グリッドで出し、選んで開く。行は `show_rows` で仮想化し、見えている行の
+//! 索引 DB の冊を表紙グリッドで出し、選んで開く。行は自前の配置（`Layout`）で仮想化し、見えている行の
 //! 表紙だけを DB から読んでテクスチャにする（上限 [`MAX_TEXTURES`] 枚、古い物から捨てる）。
 //! 表紙が無い冊があれば、裏スレッドで `Index::generate_covers` を回し、できた分から出す。
 //! 壊れた冊は×印・赤字で出し、開こうとすると理由を状態欄に出す（設計 A-6）。
 //!
 //! 並びは索引の順（フォルダごと・その中は題名の自然順）。同じフォルダに 2 冊以上あれば、フォルダ名の
 //! 見出しを付けて 1 かたまりにし、次のかたまりは新しい行から始める（[`segments`]）。
+//!
+//! 選んだ冊（Ctrl / Shift で複数）は、ごみ箱へ送る・別のフォルダへ移すことができる（[`edit`]）。
+//! 表紙をつかんでフォルダの見出しへ落としても移せる。
 
-use std::collections::{HashMap, VecDeque};
+mod edit;
+
+pub(crate) use edit::confirm_trash;
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +41,10 @@ const RECHECK: Duration = Duration::from_millis(500);
 
 /// 題名に使う行数の上限。
 const TITLE_ROWS: usize = 2;
+
+/// 表紙を運んでいるとき、一覧の上下の端からこの距離に入ると送る。1 フレームに `CARRY_SCROLL` 点。
+const CARRY_EDGE: f32 = 48.0;
+const CARRY_SCROLL: f32 = 18.0;
 
 /// フォルダの見出し（または区切り線）の高さ。
 pub const HEADER_H: f32 = 34.0;
@@ -200,6 +211,20 @@ pub struct Library {
     segments: Vec<Segment>,
     layout: Layout,
     selected: usize,
+    /// 複数選択（冊の番号）。空なら `selected` の 1 冊が操作の対象
+    marked: BTreeSet<usize>,
+    /// Shift で範囲を伸ばす起点
+    anchor: usize,
+    /// 出している確認・移動先の選択
+    dialog: Option<edit::Dialog>,
+    /// 表紙をつかんで運んでいる最中（フォルダの見出しへ落とすと移す）
+    carrying: bool,
+    /// 新しいフォルダを作る場所で、空のフォルダを消す上限（`root`。無ければ冊に共通する先頭のフォルダ）
+    base: Option<PathBuf>,
+    /// ごみ箱へ送る処理（試験では差し替える）
+    trash: fn(&Path) -> Result<(), String>,
+    /// 操作の結果（失敗は `status` に赤字で出す）
+    info: Option<String>,
     covers: HashMap<i64, CoverTex>,
     /// テクスチャを作った順（古い物から捨てる）
     lru: VecDeque<i64>,
@@ -223,8 +248,19 @@ impl Library {
         };
         let paths: Vec<&Path> = rows.iter().map(|r| r.path.as_path()).collect();
         let segments = segments(&paths, root);
+        let base = match root {
+            Some(root) => std::path::absolute(root).ok(),
+            None => crate::fileops::common_dir(paths.iter().filter_map(|p| p.parent())),
+        };
         Ok(Self {
             segments,
+            marked: BTreeSet::new(),
+            anchor: 0,
+            dialog: None,
+            carrying: false,
+            base,
+            trash: crate::fileops::trash,
+            info: None,
             layout: Layout::default(),
             db: db.to_path_buf(),
             root: root.map(Path::to_path_buf),
@@ -304,15 +340,74 @@ impl Library {
         }
     }
 
+    /// 操作の対象の冊の番号（複数選択があればそれ、無ければ選んでいる 1 冊）。一覧の順。
+    #[must_use]
+    pub fn targets(&self) -> Vec<usize> {
+        if self.marked.is_empty() {
+            (self.selected < self.rows.len())
+                .then_some(self.selected)
+                .into_iter()
+                .collect()
+        } else {
+            self.marked.iter().copied().collect()
+        }
+    }
+
+    /// ごみ箱へ送る処理を差し替える（試験で実際のごみ箱を使わないため）。
+    pub fn set_trash(&mut self, trash: fn(&Path) -> Result<(), String>) {
+        self.trash = trash;
+    }
+
     /// 状態欄の文言（壊れた冊の理由など）。
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some(text.into());
     }
 
+    /// `i` だけを選ぶ（複数選択は解く）。
+    fn select_only(&mut self, i: usize) {
+        self.selected = i;
+        self.anchor = i;
+        self.marked.clear();
+    }
+
+    /// 起点から `selected` までを複数選択にする（Shift）。
+    fn mark_range(&mut self) {
+        let (a, b) = (
+            self.anchor.min(self.selected),
+            self.anchor.max(self.selected),
+        );
+        self.marked = (a..=b).collect();
+    }
+
+    /// クリックでの選択。Ctrl は 1 冊ずつ足す / 外す、Shift は起点からの範囲。
+    fn click_select(&mut self, i: usize, modifiers: egui::Modifiers) {
+        if modifiers.shift {
+            self.selected = i;
+            self.mark_range();
+        } else if modifiers.command {
+            if self.marked.is_empty() {
+                self.marked.insert(self.selected);
+            }
+            if !self.marked.remove(&i) {
+                self.marked.insert(i);
+            }
+            self.selected = i;
+            self.anchor = i;
+        } else {
+            self.select_only(i);
+        }
+    }
+
+    /// `si` 番目のかたまりのフォルダ。
+    fn segment_dir(&self, si: usize) -> Option<PathBuf> {
+        let first = self.segments.get(si)?.range.start;
+        Some(self.rows.get(first)?.path.parent()?.to_path_buf())
+    }
+
     /// `path` の冊を選んで見える所へ送る（閲覧から戻ったとき、読んでいた冊に合わせる）。
     pub fn select_path(&mut self, path: &Path) {
         if let Some(i) = self.rows.iter().position(|r| r.path == path) {
-            self.selected = i;
+            self.select_only(i);
             self.scroll_to_selected = true;
         }
     }
@@ -326,22 +421,32 @@ impl Library {
         if self.layout.cols != cols {
             self.layout = Layout::new(&self.segments, cols);
         }
-        let mut action = self.handle_keys(&ctx);
+        // 確認・移動先の選択を出している間は、一覧はキーもクリックも受けない
+        let had_dialog = self.dialog.is_some();
+        let mut action = if had_dialog {
+            None
+        } else {
+            self.handle_keys(&ctx)
+        };
 
         let running = self.thumbs_running.load(Ordering::SeqCst);
-        let head = format!(
-            "{}  {} ファイル{}",
+        let mut head = format!(
+            "{}  {} ファイル",
             self.root
                 .as_deref()
                 .map_or_else(|| "（全ルート）".to_string(), |r| r.display().to_string()),
             self.rows.len(),
-            if running {
-                " / 表紙を作成中…"
-            } else {
-                ""
-            }
         );
+        if !self.marked.is_empty() {
+            head.push_str(&format!(" / {} ファイルを選択中", self.marked.len()));
+        }
+        if running {
+            head.push_str(" / 表紙を作成中…");
+        }
         ui.label(head);
+        if let Some(info) = &self.info {
+            ui.label(info);
+        }
         if let Some(status) = &self.status {
             ui.colored_label(egui::Color32::LIGHT_RED, status);
         }
@@ -372,10 +477,37 @@ impl Library {
         let mut budget = COVERS_PER_FRAME;
         self.covers_pending = 0;
         let mut clicked = None;
+        let mut context_on = None;
+        let mut grabbed = None;
+        let mut menu = None;
+        let mut drop_seg = None;
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let sense = if had_dialog {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click_and_drag()
+        };
         let out = area.show_viewport(ui, |ui, viewport| {
             ui.set_height(self.layout.height);
             let origin = ui.max_rect().min;
             let width = ui.available_width();
+            // 運んでいる間、上下の端に寄せると送る（見えていない見出しへ落とせるように）
+            if let (true, Some(p)) = (self.carrying, pointer) {
+                let clip = ui.clip_rect();
+                let dy = if p.y < clip.top() + CARRY_EDGE {
+                    CARRY_SCROLL
+                } else if p.y > clip.bottom() - CARRY_EDGE {
+                    -CARRY_SCROLL
+                } else {
+                    0.0
+                };
+                if dy != 0.0 {
+                    ui.scroll_with_delta_animation(
+                        egui::vec2(0.0, dy),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
             // 見えている行だけ描く（行の位置は見出しの分だけずれるので、配置から引く）
             let first = self
                 .layout
@@ -391,14 +523,29 @@ impl Library {
                         origin + egui::vec2(c as f32 * CELL_W, top),
                         egui::vec2(CELL_W, CELL_H),
                     );
-                    let resp =
-                        ui.interact(rect, ui.scope_id().with(("cell", i)), egui::Sense::click());
+                    let resp = ui.interact(rect, ui.scope_id().with(("cell", i)), sense);
                     if resp.clicked() {
                         clicked = Some((i, false));
                     }
                     if resp.double_clicked() {
                         clicked = Some((i, true));
                     }
+                    if resp.secondary_clicked() {
+                        context_on = Some(i);
+                    }
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        grabbed = Some(i);
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("移動…").clicked() {
+                            menu = Some(edit::Dialog::pick());
+                            ui.close();
+                        }
+                        if ui.button("ごみ箱へ送る").clicked() {
+                            menu = Some(edit::Dialog::Delete);
+                            ui.close();
+                        }
+                    });
                     self.draw_cell(ui, &ctx, rect, i, &mut budget);
                 }
             }
@@ -410,7 +557,17 @@ impl Library {
                     origin + egui::vec2(0.0, top),
                     egui::vec2(width, HEADER_H),
                 );
-                draw_header(ui, rect, &self.segments[si].label);
+                let label = &self.segments[si].label;
+                // 運んでいる冊を落とせるのは、名前のある見出しだけ
+                let hot = self.carrying
+                    && !label.is_empty()
+                    && pointer.is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
+                if hot {
+                    drop_seg = Some(si);
+                    ui.painter()
+                        .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                }
+                draw_header(ui, rect, label);
             }
         });
         self.scroll = (out.state.clamped_offset().y, out.inner_rect.height());
@@ -418,20 +575,78 @@ impl Library {
             ctx.request_repaint_after(if budget == 0 { Duration::ZERO } else { RECHECK });
         }
         if let Some((i, double)) = clicked {
-            self.selected = i;
+            self.info = None;
             if double {
+                self.select_only(i);
                 action = action.or_else(|| self.open_selected());
+            } else {
+                self.click_select(i, ctx.input(|i| i.modifiers));
             }
         }
+        // 選んでいない冊の上で右クリック / つかんだときは、その冊だけを対象にする
+        if let Some(i) = context_on.or(grabbed)
+            && !self.targets().contains(&i)
+        {
+            self.select_only(i);
+        }
+        if grabbed.is_some() {
+            self.carrying = true;
+        }
+        if self.carrying {
+            self.carry(&ctx, pointer, drop_seg);
+        }
+        if let Some(dialog) = menu {
+            self.dialog = Some(dialog);
+        }
+        if self.dialog.is_some() {
+            self.show_dialog(ui, had_dialog);
+        }
         action
+    }
+
+    /// 表紙を運んでいる間の表示と、離したときの移動。
+    fn carry(&mut self, ctx: &egui::Context, pointer: Option<egui::Pos2>, drop_seg: Option<usize>) {
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.carrying = false;
+            if let Some(dir) = drop_seg.and_then(|si| self.segment_dir(si)) {
+                self.move_targets(&dir);
+            }
+            return;
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        ctx.request_repaint();
+        let Some(pos) = pointer else { return };
+        let text = match drop_seg {
+            Some(si) => format!("「{}」へ移動", self.segments[si].label),
+            None => format!(
+                "{} ファイルを移動（フォルダの見出しへ）",
+                self.targets().len()
+            ),
+        };
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("library-carry"));
+        let painter = ctx.layer_painter(layer);
+        let visuals = &ctx.global_style().visuals;
+        let galley = painter.layout_no_wrap(
+            text,
+            egui::FontId::proportional(14.0),
+            visuals.strong_text_color(),
+        );
+        let rect = egui::Rect::from_min_size(pos + egui::vec2(16.0, 16.0), galley.size());
+        painter.rect_filled(
+            rect.expand2(egui::vec2(8.0, 4.0)),
+            6.0,
+            visuals.extreme_bg_color,
+        );
+        painter.galley(rect.min, galley, visuals.strong_text_color());
     }
 
     /// 矢印で選択、Enter で開く、Esc で閉じる。
     fn handle_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
         let n = self.rows.len();
-        let (dx, dy, home, end, enter, esc) = ctx.input(|i| {
+        let (dx, dy, home, end, enter, esc, delete, move_key, all, shift) = ctx.input(|i| {
             let k = |key| i.key_pressed(key);
             let page = 3;
+            let plain = !i.modifiers.command && !i.modifiers.alt;
             (
                 isize::from(k(egui::Key::ArrowRight)) - isize::from(k(egui::Key::ArrowLeft)),
                 isize::from(k(egui::Key::ArrowDown)) - isize::from(k(egui::Key::ArrowUp))
@@ -441,10 +656,31 @@ impl Library {
                 k(egui::Key::End),
                 k(egui::Key::Enter),
                 k(egui::Key::Escape),
+                k(egui::Key::Delete),
+                plain && k(egui::Key::M),
+                i.modifiers.command && k(egui::Key::A),
+                i.modifiers.shift,
             )
         });
         if esc {
+            // 運んでいる最中・複数選択中の Esc は、それをやめるだけ（窓は閉じない）
+            if self.carrying || !self.marked.is_empty() {
+                self.carrying = false;
+                self.marked.clear();
+                return None;
+            }
             return Some(Action::Close);
+        }
+        if n > 0 && delete {
+            self.dialog = Some(edit::Dialog::Delete);
+            return None;
+        }
+        if n > 0 && move_key {
+            self.dialog = Some(edit::Dialog::pick());
+            return None;
+        }
+        if all {
+            self.marked = (0..n).collect();
         }
         let before = self.selected;
         if dx != 0 || dy != 0 {
@@ -458,7 +694,13 @@ impl Library {
         }
         if self.selected != before {
             self.status = None;
+            self.info = None;
             self.scroll_to_selected = true;
+            if shift {
+                self.mark_range();
+            } else {
+                self.select_only(self.selected);
+            }
         }
         if enter {
             return self.open_selected();
@@ -492,8 +734,17 @@ impl Library {
         let row = self.rows[i].clone();
         let painter = ui.painter_at(rect);
         let visuals = ui.visuals();
-        if i == self.selected {
+        // 複数選択中は選んだ冊を塗り、今いる冊は枠で示す
+        if self.marked.contains(&i) || (self.marked.is_empty() && i == self.selected) {
             painter.rect_filled(rect.shrink(2.0), 6.0, visuals.selection.bg_fill);
+        }
+        if !self.marked.is_empty() && i == self.selected {
+            painter.rect_stroke(
+                rect.shrink(2.0),
+                6.0,
+                egui::Stroke::new(2.0, visuals.strong_text_color()),
+                egui::StrokeKind::Inside,
+            );
         }
         let thumb_rect =
             egui::Rect::from_min_size(rect.min + egui::vec2((CELL_W - THUMB.x) / 2.0, 8.0), THUMB);
