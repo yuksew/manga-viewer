@@ -114,7 +114,13 @@ fn lists_books_in_natural_order_with_broken_marked() {
     assert!(pos("v1\n") < pos("v2\n") && pos("v2\n") < pos("v10\n"));
     assert!(text.contains("4 ファイル"), "{text}");
     assert!(text.contains("2 ページ"));
-    assert!(text.contains("壊れたファイル") && text.contains("×"));
+    // 壊れた冊は別のフォルダ（x）で、窓の下に隠れている。そこまで送って確かめる
+    h.key(egui::Key::End);
+    let (text, _) = h.frame(vec![]);
+    assert!(
+        text.contains("壊れたファイル") && text.contains("×"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -179,7 +185,7 @@ fn covers_from_db_are_shown_as_textures() {
     assert!(!sizes.contains(&[238, 340]));
 }
 
-/// 同じフォルダに 2 冊以上あれば、フォルダ名の見出しの下にまとめて出す。
+/// 冊はフォルダ名の見出しの下にまとめて出す。
 #[test]
 fn books_are_grouped_under_folder_headings() {
     let t = TmpDir::new("lib-folders");

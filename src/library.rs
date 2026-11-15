@@ -5,8 +5,8 @@
 //! 表紙が無い冊があれば、裏スレッドで `Index::generate_covers` を回し、できた分から出す。
 //! 壊れた冊は×印・赤字で出し、開こうとすると理由を状態欄に出す（設計 A-6）。
 //!
-//! 並びは索引の順（フォルダごと・その中は題名の自然順）。同じフォルダに 2 冊以上あれば、フォルダ名の
-//! 見出しを付けて 1 かたまりにし、次のかたまりは新しい行から始める（[`segments`]）。
+//! 並びは索引の順（フォルダごと・その中は題名の自然順）。フォルダごとにフォルダ名の見出しを付けて
+//! 1 かたまりにし（1 冊だけのフォルダにも付ける）、次のかたまりは新しい行から始める（[`segments`]）。
 //!
 //! 選んだ冊（Ctrl / Shift で複数）は、ごみ箱へ送る・別のフォルダへ移すことができる（[`edit`]）。
 //! 表紙をつかんでフォルダの見出しへ落としても移せる。
@@ -75,7 +75,7 @@ pub fn move_selection(sel: usize, dx: isize, dy: isize, rows: &[Range<usize>]) -
     sel.saturating_add_signed(dx).min(count - 1)
 }
 
-/// 一覧の 1 かたまり。`label` が空なら見出しなし（まとめるほどでない冊の並び）。
+/// 一覧の 1 かたまり（1 つのフォルダの冊）。`label` が空なら見出しなし（`root` 直下の冊）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     /// 見出しに出すフォルダ（`root` からの相対。`root` が無ければ全体）
@@ -86,8 +86,8 @@ pub struct Segment {
 
 /// 一覧の順に並んだ冊のパスを、フォルダごとのかたまりに分ける。
 ///
-/// 同じフォルダに 2 冊以上あればそのフォルダ名を見出しにする。1 冊だけのフォルダと `root` 直下の冊は、
-/// 続いている分をまとめて見出しなしの 1 かたまりにする（冊ごとに見出しが付くのを避ける）。
+/// どのフォルダにもそのフォルダ名の見出しを付ける（1 冊だけのフォルダにも。見出しが無いと、どの
+/// フォルダにも入っていないように見える）。`root` 直下の冊だけは見出しが空になる。
 #[must_use]
 pub fn segments(paths: &[&Path], root: Option<&Path>) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
@@ -99,18 +99,10 @@ pub fn segments(paths: &[&Path], root: Option<&Path>) -> Vec<Segment> {
             .take_while(|p| p.parent() == dir)
             .count();
         let end = start + len;
-        let label = if len >= 2 {
-            dir.map_or_else(String::new, |d| dir_label(d, root))
-        } else {
-            String::new()
-        };
-        match out.last_mut() {
-            Some(prev) if label.is_empty() && prev.label.is_empty() => prev.range.end = end,
-            _ => out.push(Segment {
-                label,
-                range: start..end,
-            }),
-        }
+        out.push(Segment {
+            label: dir.map_or_else(String::new, |d| dir_label(d, root)),
+            range: start..end,
+        });
         start = end;
     }
     out
@@ -929,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_with_two_or_more_books_get_a_heading() {
+    fn every_folder_gets_a_heading_even_with_one_book() {
         let root = std::path::absolute("lib-root").unwrap();
         let paths: Vec<PathBuf> = [
             "top1.zip",
@@ -952,14 +944,15 @@ mod tests {
             [
                 seg("", 0..2), // root 直下は見出しなし
                 seg("a", 2..4),
-                seg("", 4..6), // 1 冊だけのフォルダはまとめる
+                seg("b", 4..5), // 1 冊だけのフォルダにも見出しを付ける
+                seg("c", 5..6),
                 seg(&x, 6..8),
             ]
         );
         // root が無ければ見出しは全体のパス
         let all = segments(&paths, None);
         assert_eq!(all[0], seg(&root.display().to_string(), 0..2));
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
     }
 
     #[test]

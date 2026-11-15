@@ -105,7 +105,7 @@ fn empty_window_drags_from_anywhere() {
 fn library(t: &TmpDir) -> ViewApp {
     let root = t.0.join("root");
     for name in ["v1", "v2", "v3"] {
-        write_zip(&root.join(format!("{name}/{name}.zip")), &["001.png"]);
+        write_zip(&root.join(format!("s/{name}.zip")), &["001.png"]);
     }
     let db = t.0.join("db/index.db");
     fs::create_dir_all(db.parent().unwrap()).unwrap();
