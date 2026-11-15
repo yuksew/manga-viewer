@@ -178,3 +178,37 @@ fn covers_from_db_are_shown_as_textures() {
     let (_, sizes) = h.frame(vec![]);
     assert!(!sizes.contains(&[238, 340]));
 }
+
+/// 同じフォルダに 2 冊以上あれば、フォルダ名の見出しの下にまとめて出す。
+#[test]
+fn books_are_grouped_under_folder_headings() {
+    let t = TmpDir::new("lib-folders");
+    let root = t.0.join("root");
+    for path in ["beta/01.zip", "alpha/02.zip", "alpha/01.zip", "beta/02.zip"] {
+        write_zip(&root.join(path), &["001.png"]);
+    }
+    let db = t.0.join("db/index.db");
+    Index::open(&db).unwrap().reindex(&root).unwrap();
+    let mut h = Harness::new(&db, &root);
+    let (text, _) = h.frame(vec![]);
+    assert!(
+        text.contains("alpha\n") && text.contains("beta\n"),
+        "{text}"
+    );
+    let dirs: Vec<String> = h
+        .app
+        .library()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|r| {
+            let dir = r.path.parent().unwrap().file_name().unwrap();
+            format!("{}/{}", dir.to_string_lossy(), r.title)
+        })
+        .collect();
+    assert_eq!(dirs, ["alpha/01", "alpha/02", "beta/01", "beta/02"]);
+    // ↓ は次のかたまりの同じ列へ（4 列の窓。alpha は 1 行に収まる）
+    h.key(egui::Key::ArrowRight);
+    h.key(egui::Key::ArrowDown);
+    assert_eq!(h.app.library().unwrap().selected(), 3);
+}

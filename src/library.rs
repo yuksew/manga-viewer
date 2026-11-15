@@ -4,8 +4,12 @@
 //! 表紙だけを DB から読んでテクスチャにする（上限 [`MAX_TEXTURES`] 枚、古い物から捨てる）。
 //! 表紙が無い冊があれば、裏スレッドで `Index::generate_covers` を回し、できた分から出す。
 //! 壊れた冊は×印・赤字で出し、開こうとすると理由を状態欄に出す（設計 A-6）。
+//!
+//! 並びは索引の順（フォルダごと・その中は題名の自然順）。同じフォルダに 2 冊以上あれば、フォルダ名の
+//! 見出しを付けて 1 かたまりにし、次のかたまりは新しい行から始める（[`segments`]）。
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +21,8 @@ use crate::index::{BookRow, Index, Status};
 
 /// 1 マスの幅（表紙 + 余白）。
 pub const CELL_W: f32 = 200.0;
-/// 1 マスの高さ（表紙 + 題名 2 行 + 頁数）。
-pub const CELL_H: f32 = 300.0;
+/// 1 マスの高さ（表紙 + 題名 2 行 + 頁数。題名が 2 行でも頁数と重ならない高さ）。
+pub const CELL_H: f32 = 320.0;
 /// マスの中の表紙の枠（設計の表紙上限 240×340 を縮めて出す）。
 const THUMB: egui::Vec2 = egui::vec2(180.0, 240.0);
 /// 表紙テクスチャを持つ上限（設計 p0-3a の LRU 300 枚）。
@@ -28,20 +32,145 @@ const COVERS_PER_FRAME: usize = 24;
 /// 裏で表紙を作っている間、「まだ無い」表紙を DB に問い直す間隔。
 const RECHECK: Duration = Duration::from_millis(500);
 
+/// 題名に使う行数の上限。
+const TITLE_ROWS: usize = 2;
+
+/// フォルダの見出し（または区切り線）の高さ。
+pub const HEADER_H: f32 = 34.0;
+
 /// 窓幅に入る列数（最小 1）。
 #[must_use]
 pub fn grid_columns(width: f32) -> usize {
     ((width / CELL_W).floor() as usize).max(1)
 }
 
-/// 選択の移動。`dx` は左右（±1）、`dy` は上下の行数。端で止まる。
+/// 選択の移動。`dx` は左右（±1。かたまりをまたぐ）、`dy` は上下の行数（同じ列へ。短い行では右端）。
+/// 端で止まる。`rows` はマスの行（各行に入る冊の番号の範囲）。
 #[must_use]
-pub fn move_selection(sel: usize, dx: isize, dy: isize, cols: usize, count: usize) -> usize {
-    if count == 0 {
+pub fn move_selection(sel: usize, dx: isize, dy: isize, rows: &[Range<usize>]) -> usize {
+    let Some(last) = rows.last() else {
         return 0;
+    };
+    let count = last.end;
+    let mut sel = sel.min(count - 1);
+    if dy != 0 {
+        let r = rows.partition_point(|row| row.end <= sel);
+        let col = sel - rows[r].start;
+        let t = r.saturating_add_signed(dy).min(rows.len() - 1);
+        if t != r {
+            sel = rows[t].start + col.min(rows[t].len() - 1);
+        }
     }
-    let delta = dx + dy * cols as isize;
-    sel.saturating_add_signed(delta).min(count - 1)
+    sel.saturating_add_signed(dx).min(count - 1)
+}
+
+/// 一覧の 1 かたまり。`label` が空なら見出しなし（まとめるほどでない冊の並び）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// 見出しに出すフォルダ（`root` からの相対。`root` が無ければ全体）
+    pub label: String,
+    /// 入っている冊の番号（一覧の順）
+    pub range: Range<usize>,
+}
+
+/// 一覧の順に並んだ冊のパスを、フォルダごとのかたまりに分ける。
+///
+/// 同じフォルダに 2 冊以上あればそのフォルダ名を見出しにする。1 冊だけのフォルダと `root` 直下の冊は、
+/// 続いている分をまとめて見出しなしの 1 かたまりにする（冊ごとに見出しが付くのを避ける）。
+#[must_use]
+pub fn segments(paths: &[&Path], root: Option<&Path>) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    let mut start = 0;
+    while start < paths.len() {
+        let dir = paths[start].parent();
+        let len = paths[start..]
+            .iter()
+            .take_while(|p| p.parent() == dir)
+            .count();
+        let end = start + len;
+        let label = if len >= 2 {
+            dir.map_or_else(String::new, |d| dir_label(d, root))
+        } else {
+            String::new()
+        };
+        match out.last_mut() {
+            Some(prev) if label.is_empty() && prev.label.is_empty() => prev.range.end = end,
+            _ => out.push(Segment {
+                label,
+                range: start..end,
+            }),
+        }
+        start = end;
+    }
+    out
+}
+
+/// `dir` の見出し。`root` の下なら相対パス（`root` そのものは空）、そうでなければ全体。
+fn dir_label(dir: &Path, root: Option<&Path>) -> String {
+    let Some(root) = root else {
+        return dir.display().to_string();
+    };
+    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut rest = dir.components();
+    for r in root.components() {
+        match rest.next() {
+            Some(c) if c.as_os_str().eq_ignore_ascii_case(r.as_os_str()) => {}
+            _ => return dir.display().to_string(),
+        }
+    }
+    rest.as_path().display().to_string()
+}
+
+/// かたまりを窓の列数で行に割った配置。
+#[derive(Default)]
+struct Layout {
+    cols: usize,
+    /// 見出し（上端の位置・かたまりの番号）
+    headers: Vec<(f32, usize)>,
+    /// マスの行（冊の番号の範囲）と、その上端の位置
+    rows: Vec<Range<usize>>,
+    row_tops: Vec<f32>,
+    height: f32,
+}
+
+impl Layout {
+    fn new(segments: &[Segment], cols: usize) -> Layout {
+        let mut lay = Layout {
+            cols,
+            ..Layout::default()
+        };
+        let mut y = 0.0;
+        for (si, seg) in segments.iter().enumerate() {
+            // 先頭の見出しなしのかたまりには区切りも要らない
+            if si > 0 || !seg.label.is_empty() {
+                lay.headers.push((y, si));
+                y += HEADER_H;
+            }
+            let mut start = seg.range.start;
+            while start < seg.range.end {
+                let end = (start + cols).min(seg.range.end);
+                lay.rows.push(start..end);
+                lay.row_tops.push(y);
+                y += CELL_H;
+                start = end;
+            }
+        }
+        lay.height = y;
+        lay
+    }
+
+    /// `sel` の冊を見せるのに要る縦の範囲（かたまりの先頭の行なら見出しも入れる）。
+    fn span_of(&self, sel: usize) -> (f32, f32) {
+        let r = self.rows.partition_point(|row| row.end <= sel);
+        let Some(&top) = self.row_tops.get(r) else {
+            return (0.0, 0.0);
+        };
+        let headed = self
+            .headers
+            .iter()
+            .any(|(y, _)| (y + HEADER_H - top).abs() < 0.5);
+        (if headed { top - HEADER_H } else { top }, top + CELL_H)
+    }
 }
 
 /// 一覧で起きたこと。
@@ -68,6 +197,8 @@ pub struct Library {
     root: Option<PathBuf>,
     index: Option<Index>,
     rows: Vec<BookRow>,
+    segments: Vec<Segment>,
+    layout: Layout,
     selected: usize,
     covers: HashMap<i64, CoverTex>,
     /// テクスチャを作った順（古い物から捨てる）
@@ -90,7 +221,11 @@ impl Library {
             Some(root) => index.books_under(root)?,
             None => index.books()?,
         };
+        let paths: Vec<&Path> = rows.iter().map(|r| r.path.as_path()).collect();
+        let segments = segments(&paths, root);
         Ok(Self {
+            segments,
+            layout: Layout::default(),
             db: db.to_path_buf(),
             root: root.map(Path::to_path_buf),
             index: Some(index),
@@ -188,7 +323,10 @@ impl Library {
         // 文字を選べるラベルはドラッグを取るので、一覧の上のドラッグを窓の移動に使えるよう選べなくする
         ui.style_mut().interaction.selectable_labels = false;
         let cols = grid_columns(ui.available_width());
-        let mut action = self.handle_keys(&ctx, cols);
+        if self.layout.cols != cols {
+            self.layout = Layout::new(&self.segments, cols);
+        }
+        let mut action = self.handle_keys(&ctx);
 
         let running = self.thumbs_running.load(Ordering::SeqCst);
         let head = format!(
@@ -214,7 +352,6 @@ impl Library {
             return action;
         }
 
-        let n_rows = self.rows.len().div_ceil(cols);
         // 一覧の上のドラッグは窓の移動に使うので、ドラッグでのスクロールはしない（ホイール・スクロールバーは使える）
         let mut area = egui::ScrollArea::vertical()
             .id_salt("library-grid")
@@ -224,40 +361,56 @@ impl Library {
                 ..egui::scroll_area::ScrollSource::ALL
             });
         if std::mem::take(&mut self.scroll_to_selected) {
-            let top = (self.selected / cols) as f32 * CELL_H;
+            let (top, bottom) = self.layout.span_of(self.selected);
             let (offset, height) = self.scroll;
             if top < offset {
                 area = area.vertical_scroll_offset(top);
-            } else if top + CELL_H > offset + height && height > 0.0 {
-                area = area.vertical_scroll_offset(top + CELL_H - height);
+            } else if bottom > offset + height && height > 0.0 {
+                area = area.vertical_scroll_offset(bottom - height);
             }
         }
         let mut budget = COVERS_PER_FRAME;
         self.covers_pending = 0;
         let mut clicked = None;
-        let out = area.show_rows(ui, CELL_H, n_rows, |ui, range| {
-            for r in range {
-                ui.horizontal(|ui| {
-                    // 列数は CELL_W だけで割るので、マスの間に隙間を入れない（入れると右端の列が欠ける）
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    for c in 0..cols {
-                        let i = r * cols + c;
-                        if i >= self.rows.len() {
-                            break;
-                        }
-                        let (rect, resp) = ui
-                            .allocate_exact_size(egui::vec2(CELL_W, CELL_H), egui::Sense::click());
-                        if resp.clicked() {
-                            clicked = Some((i, false));
-                        }
-                        if resp.double_clicked() {
-                            clicked = Some((i, true));
-                        }
-                        if ui.is_rect_visible(rect) {
-                            self.draw_cell(ui, &ctx, rect, i, &mut budget);
-                        }
+        let out = area.show_viewport(ui, |ui, viewport| {
+            ui.set_height(self.layout.height);
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            // 見えている行だけ描く（行の位置は見出しの分だけずれるので、配置から引く）
+            let first = self
+                .layout
+                .row_tops
+                .partition_point(|top| top + CELL_H <= viewport.top());
+            for r in first..self.layout.rows.len() {
+                let top = self.layout.row_tops[r];
+                if top >= viewport.bottom() {
+                    break;
+                }
+                for (c, i) in self.layout.rows[r].clone().enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        origin + egui::vec2(c as f32 * CELL_W, top),
+                        egui::vec2(CELL_W, CELL_H),
+                    );
+                    let resp =
+                        ui.interact(rect, ui.scope_id().with(("cell", i)), egui::Sense::click());
+                    if resp.clicked() {
+                        clicked = Some((i, false));
                     }
-                });
+                    if resp.double_clicked() {
+                        clicked = Some((i, true));
+                    }
+                    self.draw_cell(ui, &ctx, rect, i, &mut budget);
+                }
+            }
+            for &(top, si) in &self.layout.headers {
+                if top + HEADER_H <= viewport.top() || top >= viewport.bottom() {
+                    continue;
+                }
+                let rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(0.0, top),
+                    egui::vec2(width, HEADER_H),
+                );
+                draw_header(ui, rect, &self.segments[si].label);
             }
         });
         self.scroll = (out.state.clamped_offset().y, out.inner_rect.height());
@@ -274,7 +427,7 @@ impl Library {
     }
 
     /// 矢印で選択、Enter で開く、Esc で閉じる。
-    fn handle_keys(&mut self, ctx: &egui::Context, cols: usize) -> Option<Action> {
+    fn handle_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
         let n = self.rows.len();
         let (dx, dy, home, end, enter, esc) = ctx.input(|i| {
             let k = |key| i.key_pressed(key);
@@ -295,7 +448,7 @@ impl Library {
         }
         let before = self.selected;
         if dx != 0 || dy != 0 {
-            self.selected = move_selection(self.selected, dx, dy, cols, n);
+            self.selected = move_selection(self.selected, dx, dy, &self.layout.rows);
         }
         if home {
             self.selected = 0;
@@ -369,39 +522,38 @@ impl Library {
                 }
             }
         }
+        // 題名は表紙の次に目で探す所なので、地の文より濃い色で出す
         let color = if broken {
             egui::Color32::LIGHT_RED
         } else {
-            visuals.text_color()
+            visuals.strong_text_color()
         };
         let text_top = thumb_rect.bottom() + 6.0;
-        let galley = ui.painter().layout(
+        // 題名は 2 行まで。入りきらない分は行の途中で切らず、2 行目の末尾を「…」にする
+        let mut job = egui::text::LayoutJob::simple(
             row.title.clone(),
             egui::FontId::proportional(14.0),
             color,
             CELL_W - 16.0,
         );
-        // 題名は 2 行まで（それ以上は切る）
-        let title_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 8.0, text_top),
-            egui::vec2(CELL_W - 16.0, 36.0),
-        );
-        ui.painter_at(title_rect)
-            .galley(title_rect.min, galley, color);
+        job.wrap.max_rows = TITLE_ROWS;
+        job.wrap.break_anywhere = true;
+        let galley = ui.painter().layout_job(job);
+        painter.galley(egui::pos2(rect.left() + 8.0, text_top), galley, color);
         let pages = if broken {
             "壊れたファイル".to_string()
         } else {
             format!("{} ページ", row.page_count)
         };
         painter.text(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 8.0),
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 6.0),
             egui::Align2::LEFT_BOTTOM,
             pages,
             egui::FontId::proportional(12.0),
             if broken {
                 egui::Color32::LIGHT_RED
             } else {
-                visuals.weak_text_color()
+                visuals.text_color()
             },
         );
     }
@@ -461,6 +613,25 @@ impl Library {
     }
 }
 
+/// フォルダの見出し。名前が空なら区切り線だけ（見出しなしのかたまりの前）。
+fn draw_header(ui: &egui::Ui, rect: egui::Rect, label: &str) {
+    let visuals = ui.visuals();
+    let line = egui::Stroke::new(1.0, visuals.weak_text_color());
+    let painter = ui.painter();
+    if label.is_empty() {
+        painter.hline(rect.x_range().shrink(8.0), rect.center().y, line);
+        return;
+    }
+    painter.text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        visuals.strong_text_color(),
+    );
+    painter.hline(rect.x_range().shrink(8.0), rect.bottom() - 3.0, line);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,13 +646,84 @@ mod tests {
 
     #[test]
     fn selection_moves_and_clamps() {
-        // 4 列・10 冊
-        assert_eq!(move_selection(0, 1, 0, 4, 10), 1);
-        assert_eq!(move_selection(0, -1, 0, 4, 10), 0);
-        assert_eq!(move_selection(1, 0, 1, 4, 10), 5);
-        assert_eq!(move_selection(5, 0, 1, 4, 10), 9); // 最終行は端で止まる
-        assert_eq!(move_selection(5, 0, -1, 4, 10), 1);
-        assert_eq!(move_selection(1, 0, -1, 4, 10), 0);
-        assert_eq!(move_selection(0, 1, 0, 4, 0), 0);
+        // 4 列・10 冊（1 かたまり）
+        let rows = [0..4, 4..8, 8..10];
+        assert_eq!(move_selection(0, 1, 0, &rows), 1);
+        assert_eq!(move_selection(0, -1, 0, &rows), 0);
+        assert_eq!(move_selection(9, 1, 0, &rows), 9);
+        assert_eq!(move_selection(1, 0, 1, &rows), 5);
+        assert_eq!(move_selection(7, 0, 1, &rows), 9); // 短い行では右端
+        assert_eq!(move_selection(5, 0, -1, &rows), 1);
+        assert_eq!(move_selection(1, 0, -1, &rows), 1); // 最上行では動かない
+        assert_eq!(move_selection(9, 0, 3, &rows), 9);
+        assert_eq!(move_selection(0, 1, 0, &[]), 0);
+    }
+
+    #[test]
+    fn selection_keeps_column_across_segments() {
+        // 4 列。0..2 / 2..7（2 行）/ 7..8 の 3 かたまり
+        let rows = [0..2, 2..6, 6..7, 7..8];
+        assert_eq!(move_selection(1, 0, 1, &rows), 3);
+        assert_eq!(move_selection(5, 0, 1, &rows), 6);
+        assert_eq!(move_selection(5, 0, -1, &rows), 1);
+        assert_eq!(move_selection(1, 1, 0, &rows), 2); // 左右はかたまりをまたぐ
+        assert_eq!(move_selection(0, 0, 3, &rows), 7);
+    }
+
+    fn seg(label: &str, range: Range<usize>) -> Segment {
+        Segment {
+            label: label.to_string(),
+            range,
+        }
+    }
+
+    #[test]
+    fn folders_with_two_or_more_books_get_a_heading() {
+        let root = std::path::absolute("lib-root").unwrap();
+        let paths: Vec<PathBuf> = [
+            "top1.zip",
+            "top2.zip",
+            "a/1.zip",
+            "a/2.zip",
+            "b/only.zip",
+            "c/only.zip",
+            "d/x/1.zip",
+            "d/x/2.zip",
+        ]
+        .iter()
+        // 区切りは OS のものにする（索引のパスと同じ形）
+        .map(|p| p.split('/').fold(root.clone(), |dir, part| dir.join(part)))
+        .collect();
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let x = Path::new("d").join("x").display().to_string();
+        assert_eq!(
+            segments(&paths, Some(&root)),
+            [
+                seg("", 0..2), // root 直下は見出しなし
+                seg("a", 2..4),
+                seg("", 4..6), // 1 冊だけのフォルダはまとめる
+                seg(&x, 6..8),
+            ]
+        );
+        // root が無ければ見出しは全体のパス
+        let all = segments(&paths, None);
+        assert_eq!(all[0], seg(&root.display().to_string(), 0..2));
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn layout_puts_each_segment_on_its_own_rows() {
+        let segs = [seg("", 0..3), seg("a", 3..8), seg("", 8..9)];
+        let lay = Layout::new(&segs, 4);
+        assert_eq!(lay.rows, [0..3, 3..7, 7..8, 8..9]);
+        // 先頭の見出しなしには区切りを置かない
+        assert_eq!(lay.headers, [(CELL_H, 1), (3.0 * CELL_H + HEADER_H, 2)]);
+        assert_eq!(lay.height, 4.0 * CELL_H + 2.0 * HEADER_H);
+        // かたまりの先頭の行は見出しごと見せる
+        assert_eq!(lay.span_of(3), (CELL_H, 2.0 * CELL_H + HEADER_H));
+        assert_eq!(
+            lay.span_of(7),
+            (2.0 * CELL_H + HEADER_H, 3.0 * CELL_H + HEADER_H)
+        );
     }
 }

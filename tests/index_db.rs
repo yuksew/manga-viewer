@@ -382,7 +382,8 @@ fn books_under_unreadable_subdir_are_kept_and_reported() {
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(report.skipped[0].path, root.join("locked"));
     assert_eq!(report.removed, 0);
-    assert_eq!(titles(&index), ["vol1", "vol2"]);
+    // 一覧はフォルダの順（locked → ok）
+    assert_eq!(titles(&index), ["vol2", "vol1"]);
 
     // 読めるように戻した後、本当に消えた冊は従来どおり消える
     drop(deny);
@@ -391,4 +392,32 @@ fn books_under_unreadable_subdir_are_kept_and_reported() {
     assert!(report.skipped.is_empty());
     assert_eq!(report.removed, 1);
     assert_eq!(titles(&index), ["vol1"]);
+}
+
+/// 一覧はフォルダごとにまとまる（root 直下 → フォルダの自然順。題名だけでは並べない）。
+#[test]
+fn list_groups_books_by_folder() {
+    let t = TmpDir::new("idx-folders");
+    let root = t.0.join("root");
+    for path in [
+        "s10/01.zip",
+        "s2/02.zip",
+        "s2/01.zip",
+        "s10/02.zip",
+        "zz.zip",
+    ] {
+        write_zip(&root.join(path), &["1.png"]);
+    }
+    let mut index = open(&t);
+    index.reindex(&root).unwrap();
+    let got: Vec<String> = index
+        .books()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let dir = b.path.parent().unwrap().file_name().unwrap();
+            format!("{}/{}", dir.to_string_lossy(), b.title)
+        })
+        .collect();
+    assert_eq!(got, ["root/zz", "s2/01", "s2/02", "s10/01", "s10/02"]);
 }

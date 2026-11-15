@@ -1762,6 +1762,9 @@ pub fn launch(mut app: ViewApp) -> anyhow::Result<()> {
         options,
         Box::new(|cc| {
             install_japanese_font(&cc.egui_ctx);
+            // 背景は常に黒なので、OS がライトモードでも暗い背景用の配色にする
+            //（OS に従うと文字が濃い色になり、黒い背景の上で読めない）
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
             if let (true, Some(storage)) = (app.persist, cc.storage) {
                 app.restore_state(storage);
             }

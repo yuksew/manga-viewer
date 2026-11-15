@@ -7,6 +7,7 @@
 //! 突き合わせの鍵は `path`（監査所見 3: 題名は一意でない）。`mtime_ns` と `size` が
 //! 同じ冊は中身を開き直さない（設計 §2.2 の差分索引）。
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -168,6 +169,40 @@ fn kind_parse(s: &str) -> Option<BookKind> {
     }
 }
 
+/// 一覧の並び: 置いてあるフォルダごとにまとめ、その中は題名の自然順（同じ題名は path の順）。
+///
+/// フォルダは上の階層から 1 段ずつ自然順で比べ、浅い方（親フォルダ直下の冊）を先にする。
+#[must_use]
+pub fn shelf_cmp(a_path: &Path, a_title: &str, b_path: &Path, b_title: &str) -> Ordering {
+    let (a_dir, b_dir) = (a_path.parent(), b_path.parent());
+    dir_cmp(a_dir, b_dir)
+        // 大小だけ違う別フォルダが題名で混ざらないよう、フォルダの綴りでも分ける
+        .then_with(|| a_dir.cmp(&b_dir))
+        .then_with(|| natural_cmp(a_title, b_title))
+        .then_with(|| a_path.cmp(b_path))
+}
+
+fn dir_cmp(a: Option<&Path>, b: Option<&Path>) -> Ordering {
+    let mut a = a.into_iter().flat_map(Path::components);
+    let mut b = b.into_iter().flat_map(Path::components);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = natural_cmp(
+                    &x.as_os_str().to_string_lossy(),
+                    &y.as_os_str().to_string_lossy(),
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 /// DB に入った 1 冊（`list` と GUI の一覧が読む）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookRow {
@@ -297,7 +332,7 @@ impl Index {
         )
     }
 
-    /// 一覧。題名の自然順（同じ題名は path の順）で、p0-1a の走査順と同じ。
+    /// 一覧。フォルダごと（[`shelf_cmp`]）に、その中は題名の自然順（同じ題名は path の順）。
     pub fn books(&self) -> Result<Vec<BookRow>, IndexError> {
         let mut stmt = sql("list", self.conn.prepare(SELECT_BOOKS))?;
         let mut rows = sql("list", stmt.query([]))?;
@@ -305,7 +340,7 @@ impl Index {
         while let Some(row) = sql("list", rows.next())? {
             out.push(sql("list", row_to_book(row))?);
         }
-        out.sort_by(|a, b| natural_cmp(&a.title, &b.title).then_with(|| a.path.cmp(&b.path)));
+        out.sort_by(|a, b| shelf_cmp(&a.path, &a.title, &b.path, &b.title));
         Ok(out)
     }
 
@@ -446,7 +481,7 @@ impl Index {
 
     /// 表紙が無い開ける冊について表紙を作って `covers` に書く（設計 p0-2c、#2）。
     ///
-    /// 題名の自然順（一覧で先に見える冊から）に、先頭 `limit` 冊まで作る。`root` があればその下だけ。
+    /// 一覧の順（[`shelf_cmp`]。一覧で先に見える冊から）に、先頭 `limit` 冊まで作る。`root` があればその下だけ。
     /// 作るのは専用の rayon プール（論理コア数/2、最小 1。設計 §2.2）、書き込みは単一スレッド。
     /// 既に表紙（または「作れなかった」印）がある冊は飛ばすので、2 回目は 0 件になる。
     pub fn generate_covers(
@@ -481,7 +516,7 @@ impl Index {
                 ));
             }
         }
-        todo.sort_by(|a, b| natural_cmp(&a.3, &b.3).then_with(|| a.1.cmp(&b.1)));
+        todo.sort_by(|a, b| shelf_cmp(&a.1, &a.3, &b.1, &b.3));
         let mut report = CoverReport {
             missing: todo.len(),
             ..CoverReport::default()
