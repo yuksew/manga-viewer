@@ -9,7 +9,7 @@
 //! 1 かたまりにし（1 冊だけのフォルダにも付ける）、次のかたまりは新しい行から始める（[`segments`]）。
 //!
 //! 選んだ冊（Ctrl / Shift で複数）は、ごみ箱へ送る・別のフォルダへ移すことができる（[`edit`]）。
-//! 表紙をつかんでフォルダの見出しへ落としても移せる。
+//! 表紙をつかんでフォルダの見出しへ落としても移せる。フォルダの名前も変えられる（F2・見出しの右クリック）。
 
 mod edit;
 
@@ -473,6 +473,7 @@ impl Library {
         let mut grabbed = None;
         let mut menu = None;
         let mut drop_seg = None;
+        let mut rename_seg = None;
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         let sense = if had_dialog {
             egui::Sense::hover()
@@ -560,6 +561,17 @@ impl Library {
                         .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
                 }
                 draw_header(ui, rect, label);
+                // 名前のある見出しは、右クリックでフォルダ名を変えられる
+                if !label.is_empty() && !had_dialog {
+                    let id = ui.scope_id().with(("header", si));
+                    ui.interact(rect, id, egui::Sense::click())
+                        .context_menu(|ui| {
+                            if ui.button("フォルダ名を変える…").clicked() {
+                                rename_seg = Some(si);
+                                ui.close();
+                            }
+                        });
+                }
             }
         });
         self.scroll = (out.state.clamped_offset().y, out.inner_rect.height());
@@ -589,6 +601,9 @@ impl Library {
         }
         if let Some(dialog) = menu {
             self.dialog = Some(dialog);
+        }
+        if let Some(si) = rename_seg {
+            self.ask_rename(si);
         }
         if self.dialog.is_some() {
             self.show_dialog(ui, had_dialog);
@@ -635,25 +650,28 @@ impl Library {
     /// 矢印で選択、Enter で開く、Esc で閉じる。
     fn handle_keys(&mut self, ctx: &egui::Context) -> Option<Action> {
         let n = self.rows.len();
-        let (dx, dy, home, end, enter, esc, delete, move_key, all, shift) = ctx.input(|i| {
-            let k = |key| i.key_pressed(key);
-            let page = 3;
-            let plain = !i.modifiers.command && !i.modifiers.alt;
-            (
-                isize::from(k(egui::Key::ArrowRight)) - isize::from(k(egui::Key::ArrowLeft)),
-                isize::from(k(egui::Key::ArrowDown)) - isize::from(k(egui::Key::ArrowUp))
-                    + page
-                        * (isize::from(k(egui::Key::PageDown)) - isize::from(k(egui::Key::PageUp))),
-                k(egui::Key::Home),
-                k(egui::Key::End),
-                k(egui::Key::Enter),
-                k(egui::Key::Escape),
-                k(egui::Key::Delete),
-                plain && k(egui::Key::M),
-                i.modifiers.command && k(egui::Key::A),
-                i.modifiers.shift,
-            )
-        });
+        let (dx, dy, home, end, enter, esc, delete, move_key, rename, all, shift) =
+            ctx.input(|i| {
+                let k = |key| i.key_pressed(key);
+                let page = 3;
+                let plain = !i.modifiers.command && !i.modifiers.alt;
+                (
+                    isize::from(k(egui::Key::ArrowRight)) - isize::from(k(egui::Key::ArrowLeft)),
+                    isize::from(k(egui::Key::ArrowDown)) - isize::from(k(egui::Key::ArrowUp))
+                        + page
+                            * (isize::from(k(egui::Key::PageDown))
+                                - isize::from(k(egui::Key::PageUp))),
+                    k(egui::Key::Home),
+                    k(egui::Key::End),
+                    k(egui::Key::Enter),
+                    k(egui::Key::Escape),
+                    k(egui::Key::Delete),
+                    plain && k(egui::Key::M),
+                    k(egui::Key::F2),
+                    i.modifiers.command && k(egui::Key::A),
+                    i.modifiers.shift,
+                )
+            });
         if esc {
             // 運んでいる最中・複数選択中の Esc は、それをやめるだけ（窓は閉じない）
             if self.carrying || !self.marked.is_empty() {
@@ -669,6 +687,16 @@ impl Library {
         }
         if n > 0 && move_key {
             self.dialog = Some(edit::Dialog::pick());
+            return None;
+        }
+        // F2 = 今いる冊が置いてあるフォルダの名前を変える
+        if rename
+            && let Some(si) = self
+                .segments
+                .iter()
+                .position(|seg| seg.range.contains(&self.selected))
+        {
+            self.ask_rename(si);
             return None;
         }
         if all {

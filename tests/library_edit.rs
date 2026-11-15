@@ -498,3 +498,58 @@ fn delete_while_reading_works_without_an_index() {
     assert!(!h.app.in_library());
     assert_eq!(h.app.window_title(), "manga-viewer");
 }
+
+/// F2 で、今いるファイルのフォルダの名前を変える。索引の行は引き継ぐ（作り直さない）。
+#[test]
+fn f2_renames_the_folder_and_keeps_the_index_rows() {
+    let t = TmpDir::new("edit-rename");
+    let mut h = Harness::new(&t, &BOOKS);
+    h.key(egui::Key::ArrowRight); // alpha/a2
+    let ids: Vec<i64> = h.library().rows().iter().map(|r| r.id).collect();
+    h.key(egui::Key::F2);
+    let text = h.text();
+    assert!(text.contains("フォルダ名の変更"), "{text}");
+    // 今の名前が入っていて全部選ばれているので、打てば置き換わる
+    h.type_text("zeta");
+    h.key(egui::Key::Enter);
+    assert!(!h.root.join("alpha").exists());
+    assert!(h.root.join("zeta/a1.zip").exists() && h.root.join("zeta/a2.zip").exists());
+    assert_eq!(
+        h.shelf(),
+        [
+            "beta/b1.zip",
+            "beta/b2.zip",
+            "solo/s1.zip",
+            "zeta/a1.zip",
+            "zeta/a2.zip"
+        ]
+    );
+    let now: Vec<i64> = h.library().rows().iter().map(|r| r.id).collect();
+    assert_eq!(now, [ids[2], ids[3], ids[4], ids[0], ids[1]]);
+    assert_eq!(h.library().selected(), 4, "選んでいたファイルを選んだまま");
+    assert!(h.text().contains("フォルダ名を「zeta」に変えました"));
+    // 索引し直しても増減が無い（置き場所が合っている）
+    let report = Index::open(&h.db).unwrap().reindex(&h.root).unwrap();
+    assert_eq!((report.added, report.removed), (0, 0));
+}
+
+/// 同じ名前のフォルダがあるとき・使えない名前のときは、変えずに理由を出して画面を残す。
+#[test]
+fn rename_refuses_a_taken_or_invalid_name_and_esc_cancels() {
+    let t = TmpDir::new("edit-rename-clash");
+    let mut h = Harness::new(&t, &BOOKS);
+    h.key(egui::Key::F2);
+    h.type_text("beta");
+    h.key(egui::Key::Enter);
+    let text = h.text();
+    assert!(text.contains("同じ名前のフォルダがあります"), "{text}");
+    assert!(h.root.join("alpha/a1.zip").exists());
+    // 画面は残っているので、そのまま打ち直せる
+    h.type_text("a/b");
+    h.key(egui::Key::Enter);
+    assert!(h.text().contains("その名前は使えません"));
+    h.key(egui::Key::Escape);
+    assert!(h.app.in_library(), "Esc は画面を閉じるだけ");
+    assert!(!h.text().contains("フォルダ名の変更"));
+    assert_eq!(h.shelf(), BOOKS);
+}

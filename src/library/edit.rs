@@ -1,4 +1,5 @@
-//! 一覧からの削除（ごみ箱へ送る）と移動。確認・移動先の選択の画面と、ディスク・索引への反映。
+//! 一覧からの削除（ごみ箱へ送る）・移動・フォルダ名の変更。確認・移動先の選択・名前の入力の画面と、
+//! ディスク・索引への反映。
 //!
 //! 対象は [`Library::targets`]（複数選択があればそれ、無ければ選んでいる 1 冊）。
 //! 冊が無くなって空になったフォルダは消す（`base` の手前まで。[`fileops::prune_empty_dirs`]）。
@@ -25,6 +26,8 @@ pub(super) enum Dialog {
     Delete,
     /// 移動先のフォルダを選ぶ
     Move(Picker),
+    /// フォルダの名前を変える
+    Rename(Renamer),
 }
 
 impl Dialog {
@@ -43,6 +46,17 @@ pub(super) struct Picker {
     /// 候補のフォルダ（出した最初のフレームで作る）
     all: Option<Vec<Dest>>,
     focused: bool,
+}
+
+/// フォルダ名の変更の状態。
+pub(super) struct Renamer {
+    /// 名前を変えるフォルダ
+    dir: PathBuf,
+    /// 打っている新しい名前
+    name: String,
+    focused: bool,
+    /// 変えられなかった理由（画面に出したままやり直せる）
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -71,6 +85,19 @@ impl Library {
                 Choice::Open => self.dialog = Some(Dialog::Move(picker)),
                 Choice::Cancel => {}
                 Choice::Dir(dir) => self.move_targets(&dir),
+            },
+            Some(Dialog::Rename(mut renamer)) => match rename_form(ui, &mut renamer, keys) {
+                None => self.dialog = Some(Dialog::Rename(renamer)),
+                Some(false) => {}
+                Some(true) => {
+                    // 変えられなかったら、理由を出して画面を残す
+                    if let Err(e) = self.rename_folder(&renamer.dir, &renamer.name) {
+                        renamer.error = Some(e);
+                        // Enter で入力欄から外れるので、すぐ打ち直せるよう戻す
+                        renamer.focused = false;
+                        self.dialog = Some(Dialog::Rename(renamer));
+                    }
+                }
             },
         }
     }
@@ -339,6 +366,65 @@ impl Library {
         self.report(text, shown, pruned, "移せませんでした", &errors);
     }
 
+    /// `si` 番目のかたまりのフォルダの名前を変える画面を出す。`base` 自身と、その外のフォルダは変えない。
+    pub(super) fn ask_rename(&mut self, si: usize) {
+        let Some(dir) = self.segment_dir(si) else {
+            return;
+        };
+        let inside = self
+            .base
+            .as_deref()
+            .is_some_and(|b| fileops::strip_base(&dir, b).is_some());
+        let Some(name) = dir.file_name().filter(|_| inside) else {
+            self.info = Some("このフォルダの名前は一覧からは変えられません".to_string());
+            return;
+        };
+        self.dialog = Some(Dialog::Rename(Renamer {
+            name: name.to_string_lossy().into_owned(),
+            dir,
+            focused: false,
+            error: None,
+        }));
+    }
+
+    /// フォルダ `dir` の名前を `name` に変え、その下の冊の索引の置き場所を書き換える（表紙はそのまま使う）。
+    fn rename_folder(&mut self, dir: &Path, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if dir
+            .file_name()
+            .is_some_and(|old| old.to_string_lossy() == name)
+        {
+            return Ok(());
+        }
+        let renamed = fileops::rename_dir(dir, name)?;
+        let moved = |path: &Path| fileops::strip_base(path, dir).map(|rest| renamed.join(rest));
+        let mut errors = Vec::new();
+        if let Some(index) = &self.index {
+            for row in &self.rows {
+                if let Some(to) = moved(&row.path)
+                    && let Err(e) = index.move_book(row.id, &to)
+                {
+                    errors.push(format!("{}: {e}", row.title));
+                }
+            }
+        }
+        // 選んでいた冊は、名前が変わっても選んだままにする
+        let selected = self.rows.get(self.selected).map(|r| r.path.clone());
+        self.reload();
+        if let Some(path) = selected {
+            self.select_path(&moved(&path).unwrap_or(path));
+        }
+        self.info = Some(format!("フォルダ名を「{name}」に変えました"));
+        self.status = (!errors.is_empty()).then(|| {
+            format!(
+                "{} ファイルは索引を書き換えられませんでした  {}",
+                errors.len(),
+                errors.join(" / ")
+            )
+        });
+        Ok(())
+    }
+
     /// 冊が無くなったフォルダのうち、空になったものを消す。消した数を返す。
     fn prune(&self, dirs: &[PathBuf]) -> usize {
         let Some(base) = &self.base else {
@@ -437,6 +523,61 @@ pub(crate) fn confirm_trash(ui: &mut egui::Ui, titles: &[&str], keys: bool) -> O
                 .fill(ui.visuals().selection.bg_fill)
                 .min_size(BUTTON);
             if ui.add(send).clicked() {
+                answer = Some(true);
+            }
+            if ui
+                .add(egui::Button::new("やめる").min_size(BUTTON))
+                .clicked()
+            {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
+/// フォルダ名を打つ画面。Enter = 変える / Esc = やめる。出したときは今の名前を全部選んでおく。
+fn rename_form(ui: &mut egui::Ui, renamer: &mut Renamer, keys: bool) -> Option<bool> {
+    let mut answer = None;
+    if keys {
+        ui.input(|i| {
+            if i.key_pressed(egui::Key::Enter) {
+                answer = Some(true);
+            } else if i.key_pressed(egui::Key::Escape) {
+                answer = Some(false);
+            }
+        });
+    }
+    modal(ui, "library-rename", |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("フォルダ名の変更").size(20.0).strong());
+        });
+        ui.add_space(12.0);
+        let mut out = egui::TextEdit::singleline(&mut renamer.name)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if !std::mem::replace(&mut renamer.focused, true) {
+            out.response.request_focus();
+            let end = egui::text::CCursor::new(renamer.name.chars().count());
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+            out.state.cursor.set_char_range(Some(all));
+            out.state.store(ui.ctx(), out.response.id);
+        }
+        if out.response.changed() {
+            renamer.error = None;
+        }
+        if let Some(error) = &renamer.error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let gap = 16.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add_space(((ui.available_width() - BUTTON.x * 2.0 - gap) / 2.0).max(0.0));
+            let apply = egui::Button::new(egui::RichText::new("変える").strong())
+                .fill(ui.visuals().selection.bg_fill)
+                .min_size(BUTTON);
+            if ui.add(apply).clicked() {
                 answer = Some(true);
             }
             if ui

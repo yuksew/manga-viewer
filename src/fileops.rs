@@ -1,4 +1,4 @@
-//! 一覧からのファイル操作（削除・移動）の、ディスク側の処理。
+//! 一覧からのファイル操作（削除・移動・フォルダ名の変更）の、ディスク側の処理。
 //!
 //! 冊（zip かフォルダ）をごみ箱へ送る・別のフォルダへ移す・空になったフォルダを消す。
 //! 索引 DB の更新は呼び手（[`crate::library`]）がする。
@@ -93,6 +93,24 @@ pub fn prune_empty_dirs(dir: &Path, stop: &Path) -> Vec<PathBuf> {
         }
     }
     removed
+}
+
+/// フォルダ `dir` の名前を `name` に変え（置き場所はそのまま）、新しいパスを返す。
+///
+/// 同じ名前のフォルダやファイルがあれば失敗する（大文字小文字だけの変更はできる）。
+pub fn rename_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if !valid_new_dir(name) || Path::new(name).components().count() != 1 {
+        return Err("その名前は使えません".to_string());
+    }
+    let parent = dir.parent().ok_or("親のフォルダがありません")?;
+    let target = parent.join(name);
+    // `fs::rename` は Windows では空のフォルダを黙って置き換えるので、先に確かめる
+    if target.exists() && !same_path(&target, dir) {
+        return Err("同じ名前のフォルダがあります".to_string());
+    }
+    fs::rename(dir, &target).map_err(|e| e.to_string())?;
+    Ok(target)
 }
 
 /// 新しいフォルダの名前として使えるか（`base` の下に作る相対パス。`a\b` のように重ねてもよい）。
