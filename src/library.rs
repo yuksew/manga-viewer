@@ -108,6 +108,27 @@ pub fn segments(paths: &[&Path], root: Option<&Path>) -> Vec<Segment> {
     out
 }
 
+/// ファイルの大きさの表示（1024 刻み。3 桁くらいに収める: `980 KB` / `12.3 MB` / `123 MB` / `1.23 GB`）。
+#[must_use]
+pub fn format_size(bytes: i64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes.max(0) as f64;
+    let (value, unit) = if b < KB * KB {
+        return format!("{:.0} KB", (b / KB).ceil());
+    } else if b < KB * KB * KB {
+        (b / (KB * KB), "MB")
+    } else {
+        (b / (KB * KB * KB), "GB")
+    };
+    if value < 10.0 {
+        format!("{value:.2} {unit}")
+    } else if value < 100.0 {
+        format!("{value:.1} {unit}")
+    } else {
+        format!("{value:.0} {unit}")
+    }
+}
+
 /// `dir` の見出し。`root` の下なら相対パス（`root` そのものは空）、そうでなければ全体。
 fn dir_label(dir: &Path, root: Option<&Path>) -> String {
     let Some(root) = root else {
@@ -827,6 +848,14 @@ impl Library {
                 visuals.text_color()
             },
         );
+        // 右下にファイルの大きさ（フォルダの冊は中の画像の合計）
+        painter.text(
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format_size(row.size),
+            egui::FontId::proportional(12.0),
+            visuals.text_color(),
+        );
     }
 
     /// 表紙テクスチャ（無ければ DB から読む。1 フレームの読み数は `budget` まで）。
@@ -981,6 +1010,17 @@ mod tests {
         let all = segments(&paths, None);
         assert_eq!(all[0], seg(&root.display().to_string(), 0..2));
         assert_eq!(all.len(), 5);
+    }
+
+    #[test]
+    fn sizes_are_shown_in_about_three_digits() {
+        assert_eq!(format_size(0), "0 KB");
+        assert_eq!(format_size(1), "1 KB");
+        assert_eq!(format_size(980 * 1024), "980 KB");
+        assert_eq!(format_size(1024 * 1024), "1.00 MB");
+        assert_eq!(format_size(12 * 1024 * 1024 + 300 * 1024), "12.3 MB");
+        assert_eq!(format_size(123 * 1024 * 1024), "123 MB");
+        assert_eq!(format_size(1_320_000_000), "1.23 GB");
     }
 
     #[test]
